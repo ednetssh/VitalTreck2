@@ -1,0 +1,5 @@
+{
+  "name": "VitalTrack - Controle de Pressão Arterial",
+  "description": "Um aplicativo intuitivo para monitorar sua pressão arterial, visualizar tendências e receber insights de saúde baseados em IA.",
+  "requestFramePermissions": []
+}
