@@ -9,6 +9,7 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
+import { generateLocalInsight, generateLocalTips } from "./localAi.ts";
 
 dotenv.config();
 
@@ -153,7 +154,7 @@ const signToken = (user: { id: number; email: string; name: string }) =>
   jwt.sign(user, JWT_SECRET, { expiresIn: TOKEN_TTL });
 
 /* -------------------------------------------------------------------------- */
-/* Gemini (somente no servidor)                                               */
+/* IA (opcional): Google Gemini no servidor; sem chave, usa o modo local      */
 /* -------------------------------------------------------------------------- */
 
 let aiClient: GoogleGenAI | null = null;
@@ -588,16 +589,6 @@ async function startServer() {
   /* ----------------------------- AI Routes -------------------------------- */
 
   app.post("/api/ai/insight", authenticateToken, async (req: any, res) => {
-    const ai = getAiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: "A IA ainda não foi configurada neste servidor. Peça para definir a chave GEMINI_API_KEY no arquivo .env.",
-      });
-    }
-    if (isOnAiCooldown(req.user.id)) {
-      return res.status(429).json({ error: "Calma um pouco: aguarde alguns segundos antes de gerar outra análise." });
-    }
-
     try {
       const readings: any[] = db
         .prepare(
@@ -609,111 +600,142 @@ async function startServer() {
         return res.status(400).json({ error: "Registre pelo menos uma medição antes de gerar o insight." });
       }
 
-      const dataSummary = readings
-        .slice()
-        .reverse()
-        .map(
-          (r) =>
-            `Data: ${new Date(r.timestamp).toLocaleString("pt-BR")}, Pressão: ${r.systolic}/${r.diastolic} mmHg, Pulso: ${r.pulse} bpm`
-        )
-        .join("\n");
+      const ai = getAiClient();
+      if (ai) {
+        if (isOnAiCooldown(req.user.id)) {
+          return res.status(429).json({ error: "Calma um pouco: aguarde alguns segundos antes de gerar outra análise." });
+        }
 
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents:
-          "Analise estes dados de pressão arterial e forneça um resumo amigável e conselhos de saúde em português do Brasil. " +
-          "Seja breve, encorajador e lembre que você é uma IA e não substitui um médico.\n\nDados recentes:\n" +
-          dataSummary,
-        config: {
-          systemInstruction:
-            "Você é um assistente de saúde especializado em monitoramento de pressão arterial. Seu tom é profissional, empático e informativo. Nunca prescreva ou altere doses de medicamentos.",
-        },
-      });
+        try {
+          const dataSummary = readings
+            .slice()
+            .reverse()
+            .map(
+              (r) =>
+                `Data: ${new Date(r.timestamp).toLocaleString("pt-BR")}, Pressão: ${r.systolic}/${r.diastolic} mmHg, Pulso: ${r.pulse} bpm`
+            )
+            .join("\n");
 
-      const text = response.text?.trim();
-      if (!text) throw new Error("Resposta vazia da IA.");
-      res.json({ text });
+          const response = await ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents:
+              "Analise estes dados de pressão arterial e forneça um resumo amigável e conselhos de saúde em português do Brasil. " +
+              "Seja breve, encorajador e lembre que você é uma IA e não substitui um médico.\n\nDados recentes:\n" +
+              dataSummary,
+            config: {
+              systemInstruction:
+                "Você é um assistente de saúde especializado em monitoramento de pressão arterial. Seu tom é profissional, empático e informativo. Nunca prescreva ou altere doses de medicamentos.",
+            },
+          });
+
+          const text = response.text?.trim();
+          if (text) return res.json({ text, source: "gemini" });
+          console.warn("Gemini retornou resposta vazia; usando a análise local.");
+        } catch (error) {
+          console.error("Erro no Gemini (insight); usando a análise local:", error);
+        }
+      }
+
+      res.json({ text: generateLocalInsight(readings), source: "local" });
     } catch (error) {
-      console.error("Erro na IA (insight):", error);
-      res.status(502).json({ error: "Não foi possível gerar o insight agora. Tente novamente em instantes." });
+      console.error("Erro ao gerar insight:", error);
+      res.status(500).json({ error: "Não foi possível gerar o insight agora. Tente novamente em instantes." });
     }
   });
 
   app.post("/api/ai/tips", authenticateToken, async (req: any, res) => {
-    const ai = getAiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: "A IA ainda não foi configurada neste servidor. Peça para definir a chave GEMINI_API_KEY no arquivo .env.",
-      });
-    }
-    if (isOnAiCooldown(req.user.id)) {
-      return res.status(429).json({ error: "Calma um pouco: aguarde alguns segundos antes de gerar novas dicas." });
-    }
-
     try {
       const readings: any[] = db
         .prepare(
-          "SELECT systolic, diastolic, pulse, timestamp FROM readings WHERE user_id = ? ORDER BY timestamp DESC LIMIT 5"
+          "SELECT systolic, diastolic, pulse, timestamp FROM readings WHERE user_id = ? ORDER BY timestamp DESC LIMIT 10"
         )
         .all(req.user.id);
 
-      const dataSummary = readings.length
-        ? readings
-            .map((r) => `Pressão: ${r.systolic}/${r.diastolic} mmHg, Pulso: ${r.pulse} bpm`)
-            .join("; ")
-        : "Nenhuma medição registrada ainda.";
+      const latestWeight: any = db
+        .prepare("SELECT bmi FROM weight_readings WHERE user_id = ? ORDER BY timestamp DESC LIMIT 1")
+        .get(req.user.id);
+      const activeMedications: any = db
+        .prepare("SELECT COUNT(*) AS total FROM medications WHERE user_id = ? AND is_active = 1")
+        .get(req.user.id);
 
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents:
-          `Com base nestes dados de pressão arterial: ${dataSummary}, gere 5 dicas de saúde personalizadas e práticas em português do Brasil. ` +
-          "Divida as dicas em categorias como Alimentação, Exercícios, Sono, Estresse e Geral. " +
-          "Retorne em formato JSON, sem prescrever medicamentos.",
-        config: {
-          systemInstruction:
-            "Você é um consultor de saúde proativo. Suas dicas são baseadas em evidências, práticas e motivadoras. Nunca prescreva ou altere doses de medicamentos.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                content: { type: Type.STRING },
-                category: {
-                  type: Type.STRING,
-                  description: "Alimentação, Exercícios, Sono, Estresse ou Geral",
+      const localTips = () =>
+        generateLocalTips(readings, {
+          bmi: latestWeight?.bmi ?? null,
+          hasActiveMedication: Number(activeMedications?.total ?? 0) > 0,
+          seed: readings.length + new Date().getDate(),
+        });
+
+      const ai = getAiClient();
+      if (ai) {
+        if (isOnAiCooldown(req.user.id)) {
+          return res.status(429).json({ error: "Calma um pouco: aguarde alguns segundos antes de gerar novas dicas." });
+        }
+
+        try {
+          const dataSummary = readings.length
+            ? readings
+                .slice(0, 5)
+                .map((r) => `Pressão: ${r.systolic}/${r.diastolic} mmHg, Pulso: ${r.pulse} bpm`)
+                .join("; ")
+            : "Nenhuma medição registrada ainda.";
+
+          const response = await ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents:
+              `Com base nestes dados de pressão arterial: ${dataSummary}, gere 5 dicas de saúde personalizadas e práticas em português do Brasil. ` +
+              "Divida as dicas em categorias como Alimentação, Exercícios, Sono, Estresse e Geral. " +
+              "Retorne em formato JSON, sem prescrever medicamentos.",
+            config: {
+              systemInstruction:
+                "Você é um consultor de saúde proativo. Suas dicas são baseadas em evidências, práticas e motivadoras. Nunca prescreva ou altere doses de medicamentos.",
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    content: { type: Type.STRING },
+                    category: {
+                      type: Type.STRING,
+                      description: "Alimentação, Exercícios, Sono, Estresse ou Geral",
+                    },
+                  },
+                  required: ["title", "content", "category"],
                 },
               },
-              required: ["title", "content", "category"],
             },
-          },
-        },
-      });
+          });
 
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(response.text || "[]");
-      } catch {
-        throw new Error("A resposta da IA não veio em JSON válido.");
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(response.text || "[]");
+          } catch {
+            throw new Error("A resposta da IA não veio em JSON válido.");
+          }
+          if (!Array.isArray(parsed)) throw new Error("Formato inesperado na resposta da IA.");
+
+          const tips = parsed
+            .filter((item): item is Record<string, unknown> => isRecord(item))
+            .map((item) => ({
+              title: String(item.title ?? "").trim().slice(0, 120),
+              content: String(item.content ?? "").trim().slice(0, 600),
+              category: String(item.category ?? "Geral").trim().slice(0, 40) || "Geral",
+            }))
+            .filter((tip) => tip.title.length > 0 && tip.content.length > 0)
+            .slice(0, 5);
+
+          if (tips.length > 0) return res.json({ tips, source: "gemini" });
+          console.warn("Gemini não retornou dicas; usando o modo local.");
+        } catch (error) {
+          console.error("Erro no Gemini (dicas); usando o modo local:", error);
+        }
       }
-      if (!Array.isArray(parsed)) throw new Error("Formato inesperado na resposta da IA.");
 
-      const tips = parsed
-        .filter((item): item is Record<string, unknown> => isRecord(item))
-        .map((item) => ({
-          title: String(item.title ?? "").trim().slice(0, 120),
-          content: String(item.content ?? "").trim().slice(0, 600),
-          category: String(item.category ?? "Geral").trim().slice(0, 40) || "Geral",
-        }))
-        .filter((tip) => tip.title.length > 0 && tip.content.length > 0)
-        .slice(0, 5);
-
-      if (tips.length === 0) throw new Error("A IA não retornou dicas.");
-      res.json({ tips });
+      res.json({ tips: localTips(), source: "local" });
     } catch (error) {
-      console.error("Erro na IA (dicas):", error);
-      res.status(502).json({ error: "Não foi possível gerar as dicas agora. Tente novamente em instantes." });
+      console.error("Erro ao gerar dicas:", error);
+      res.status(500).json({ error: "Não foi possível gerar as dicas agora. Tente novamente em instantes." });
     }
   });
 
@@ -755,9 +777,11 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`VitalTrack rodando em http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      console.warn("GEMINI_API_KEY não definida: os recursos de IA responderão com aviso de configuração.");
-    }
+    console.log(
+      process.env.GEMINI_API_KEY?.trim()
+        ? `VitalIA: Google Gemini (${GEMINI_MODEL})`
+        : "VitalIA: análise local (funciona sem chave de API)"
+    );
   });
 }
 

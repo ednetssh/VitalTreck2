@@ -49,7 +49,7 @@ import { ptBR } from 'date-fns/locale';
 import { motion, AnimatePresence } from 'motion/react';
 import { BloodPressureReading, Medication, BPReminder, WeightReading, HealthTip } from './types';
 import { getBPStatus, formatBP } from './utils';
-import { api, ApiError, session } from './services/api';
+import { api, ApiError, session, type AiSource } from './services/api';
 
 const errorMessage = (error: unknown, fallback: string) =>
   error instanceof Error && error.message ? error.message : fallback;
@@ -93,6 +93,7 @@ export default function App() {
   const [healthTips, setHealthTips] = useState<HealthTip[]>([]);
   const [isGeneratingTips, setIsGeneratingTips] = useState(false);
   const [tipsError, setTipsError] = useState('');
+  const [tipsSource, setTipsSource] = useState<AiSource | null>(null);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(
     () => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')
   );
@@ -115,6 +116,7 @@ export default function App() {
   const [height, setHeight] = useState('');
 
   const [aiInsight, setAiInsight] = useState<string | null>(null);
+  const [aiSource, setAiSource] = useState<AiSource | null>(null);
   const [isGeneratingInsight, setIsGeneratingInsight] = useState(false);
 
   // Form state
@@ -147,7 +149,9 @@ export default function App() {
     setWeightReadings([]);
     setHealthTips([]);
     setTipsError('');
+    setTipsSource(null);
     setAiInsight(null);
+    setAiSource(null);
     setDismissedAlertId(null);
     setAuthForm({ name: '', email: '', password: '' });
     setAuthError('');
@@ -400,7 +404,9 @@ export default function App() {
       setWeightReadings([]);
       setHealthTips([]);
       setTipsError('');
+      setTipsSource(null);
       setAiInsight(null);
+      setAiSource(null);
       setDismissedAlertId(null);
       setActiveTab('bp');
       setAuthForm({ name: '', email: '', password: '' });
@@ -519,8 +525,9 @@ export default function App() {
     setIsGeneratingTips(true);
     setTipsError('');
     try {
-      const tips = await api.getHealthTips();
-      setHealthTips(tips);
+      const result = await api.getHealthTips();
+      setHealthTips(result.tips);
+      setTipsSource(result.source);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) return;
       console.error("Error generating health tips:", error);
@@ -535,11 +542,13 @@ export default function App() {
     
     setIsGeneratingInsight(true);
     try {
-      const text = await api.getHealthInsight();
-      setAiInsight(text);
+      const result = await api.getHealthInsight();
+      setAiInsight(result.text);
+      setAiSource(result.source);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) return;
       console.error("Error generating insight:", error);
+      setAiSource(null);
       setAiInsight(errorMessage(error, "Não foi possível gerar o insight agora."));
     } finally {
       setIsGeneratingInsight(false);
@@ -879,18 +888,28 @@ export default function App() {
               className="premium-gradient rounded-[32px] p-8 text-white shadow-2xl shadow-slate-900/20 overflow-hidden relative"
             >
               <div className="relative z-10">
-                <div className="flex items-center gap-3 mb-6">
+                <div className="flex items-center gap-3 mb-6 flex-wrap">
                   <div className="bg-white/10 backdrop-blur-md p-2 rounded-xl border border-white/10">
                     <Brain className="w-6 h-6" />
                   </div>
                   <h3 className="font-bold text-xl tracking-tight">VitalIA Insights</h3>
+                  {aiInsight && aiSource && (
+                    <span className="ml-auto text-[10px] font-bold uppercase tracking-widest bg-white/10 border border-white/10 px-3 py-1.5 rounded-full">
+                      {aiSource === 'gemini' ? 'Google Gemini' : 'Análise local'}
+                    </span>
+                  )}
                 </div>
                 
                 {aiInsight ? (
                   <div className="space-y-6">
-                    <p className="text-white/90 leading-relaxed text-sm font-medium italic">
-                      "{aiInsight}"
+                    <p className="text-white/90 leading-relaxed text-sm font-medium whitespace-pre-line">
+                      {aiInsight}
                     </p>
+                    {aiSource === 'local' && (
+                      <p className="text-[11px] text-white/60 font-medium">
+                        Gerada localmente pelo VitalTrack com base nos seus registros, sem chave de API e sem enviar dados para fora.
+                      </p>
+                    )}
                     <button 
                       onClick={generateAIInsight}
                       disabled={isGeneratingInsight}
@@ -902,7 +921,7 @@ export default function App() {
                 ) : (
                   <div className="space-y-6">
                     <p className="text-white/80 text-sm font-medium">
-                      Nossa IA analisa suas tendências cardíacas para fornecer orientações personalizadas e preventivas.
+                      A VitalIA analisa suas tendências cardíacas para fornecer orientações personalizadas e preventivas. O resumo é gerado na hora, sem precisar configurar nada.
                     </p>
                     <button 
                       onClick={generateAIInsight}
@@ -1366,6 +1385,11 @@ export default function App() {
               <div>
                 <h2 className="text-3xl font-bold text-slate-900 dark:text-white tracking-tight">Dicas de Saúde</h2>
                 <p className="text-sm font-medium text-slate-500 dark:text-slate-400">Personalizadas pela VitalIA para você</p>
+                {tipsSource && (
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-indigo-500 dark:text-indigo-400 mt-1.5">
+                    {tipsSource === 'gemini' ? 'Geradas pelo Google Gemini' : 'Análise local do VitalTrack'}
+                  </p>
+                )}
               </div>
               <button 
                 onClick={generateHealthTips}
@@ -1428,6 +1452,11 @@ export default function App() {
                   <p className="text-indigo-700 dark:text-indigo-300 text-xs leading-relaxed font-medium">
                     As dicas geradas pela VitalIA são baseadas em diretrizes gerais de saúde e nos seus dados registrados. Elas não substituem o aconselhamento médico profissional. Sempre consulte seu médico antes de fazer mudanças significativas em sua dieta ou rotina de exercícios.
                   </p>
+                  {tipsSource === 'local' && (
+                    <p className="text-indigo-700 dark:text-indigo-300 text-xs leading-relaxed font-medium mt-2">
+                      Estas dicas foram montadas localmente pelo VitalTrack com regras de saúde e os seus registros, sem chave de API e sem enviar seus dados para serviços externos.
+                    </p>
+                  )}
                 </div>
               </div>
             )}

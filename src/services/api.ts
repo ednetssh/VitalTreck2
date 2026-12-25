@@ -10,6 +10,18 @@ export interface AuthUser {
   email: string;
 }
 
+export type AiSource = 'gemini' | 'local';
+
+export interface HealthInsightResult {
+  text: string;
+  source: AiSource;
+}
+
+export interface HealthTipsResult {
+  tips: HealthTip[];
+  source: AiSource;
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -206,21 +218,19 @@ export const api = {
     );
   },
 
-  async getHealthInsight(): Promise<string> {
-    const data = await request<{ text: string }>(
+  getHealthInsight() {
+    return request<HealthInsightResult>(
       '/api/ai/insight',
       { method: 'POST' },
       'Não foi possível gerar o insight agora.'
     );
-    return data.text;
   },
 
-  async getHealthTips(): Promise<HealthTip[]> {
-    const data = await request<{ tips: HealthTip[] }>(
+  getHealthTips() {
+    return request<HealthTipsResult>(
       '/api/ai/tips',
       { method: 'POST' },
       'Não foi possível gerar as dicas agora.'
     );
-    return data.tips;
   }
 };

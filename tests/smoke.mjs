@@ -163,12 +163,29 @@ async function run() {
   // JSON malformado
   assert.equal((await api("/api/readings", { method: "POST", token: anaToken, rawBody: "{quebrado" })).status, 400);
 
-  // IA sem chave configurada responde com aviso amigável, sem quebrar
+  // IA: sem chave configurada, a análise local assume e funciona normalmente
+  assert.equal((await api("/api/ai/insight", { method: "POST" })).status, 401);
+  assert.equal((await api("/api/ai/tips", { method: "POST" })).status, 401);
+
   const insight = await api("/api/ai/insight", { method: "POST", token: anaToken });
-  assert.equal(insight.status, 503);
-  assert.match(insight.data.error, /GEMINI_API_KEY/);
+  assert.equal(insight.status, 200);
+  assert.equal(insight.data.source, "local");
+  assert.match(insight.data.text, /150\/95 mmHg/);
+  assert.match(insight.data.text, /hipertensão estágio 2/i);
+  assert.match(insight.data.text, /não substitui uma consulta médica/i);
+
   const tips = await api("/api/ai/tips", { method: "POST", token: anaToken });
-  assert.equal(tips.status, 503);
+  assert.equal(tips.status, 200);
+  assert.equal(tips.data.source, "local");
+  assert.equal(tips.data.tips.length, 5);
+  assert.deepEqual(
+    tips.data.tips.map((tip) => tip.category),
+    ["Alimentação", "Exercícios", "Sono", "Estresse", "Geral"]
+  );
+  for (const tip of tips.data.tips) {
+    assert.ok(tip.title.length > 0 && tip.content.length > 0 && tip.content.length <= 600);
+  }
+  assert.match(tips.data.tips[4].title, /consulta/i);
 
   // Isolamento entre usuários
   const bob = await api("/api/register", { method: "POST", body: { name: "Bob Souza", email: "bob@example.com", password: "outra-senha-123" } });
@@ -189,6 +206,59 @@ async function run() {
   assert.equal((await api(`/api/weight/${weightId}`, { method: "DELETE", token: anaToken })).status, 200);
   assert.equal((await api(`/api/medications/${medId}`, { method: "DELETE", token: anaToken })).status, 200);
   assert.equal((await api(`/api/bp-reminders/${reminderId}`, { method: "DELETE", token: anaToken })).status, 200);
+
+  // IA para quem ainda não tem medições: dicas genéricas e insight pede uma medição
+  assert.equal((await api("/api/ai/insight", { method: "POST", token: bobToken })).status, 400);
+  const bobTips = await api("/api/ai/tips", { method: "POST", token: bobToken });
+  assert.equal(bobTips.status, 200);
+  assert.equal(bobTips.data.source, "local");
+  assert.equal(bobTips.data.tips.length, 5);
+  assert.equal(bobTips.data.tips[4].title, "Comece registrando suas medições");
+
+  // Com várias medições: o resumo calcula média e tendência
+  const bobHistory = [
+    { systolic: 150, diastolic: 95, pulse: 84, timestamp: now - 6 * 86400000 },
+    { systolic: 146, diastolic: 93, pulse: 82, timestamp: now - 5 * 86400000 },
+    { systolic: 148, diastolic: 94, pulse: 83, timestamp: now - 4 * 86400000 },
+    { systolic: 132, diastolic: 84, pulse: 76, timestamp: now - 3 * 86400000 },
+    { systolic: 128, diastolic: 82, pulse: 74, timestamp: now - 2 * 86400000 },
+    { systolic: 130, diastolic: 83, pulse: 75, timestamp: now - 86400000 },
+  ];
+  const bobReadingIds = [];
+  for (const reading of bobHistory) {
+    const id = crypto.randomUUID();
+    bobReadingIds.push(id);
+    assert.equal(
+      (await api("/api/readings", { method: "POST", token: bobToken, body: { id, ...reading } })).status,
+      200
+    );
+  }
+  const historyInsight = await api("/api/ai/insight", { method: "POST", token: bobToken });
+  assert.equal(historyInsight.status, 200);
+  assert.match(historyInsight.data.text, /média desse período ficou em 139\/89 mmHg/i);
+  assert.match(historyInsight.data.text, /tendência recente é de queda/i);
+  assert.match(historyInsight.data.text, /caiu 18 mmHg na sistólica e caiu 11 mmHg na diastólica/i);
+  for (const id of bobReadingIds) {
+    assert.equal((await api(`/api/readings/${id}`, { method: "DELETE", token: bobToken })).status, 200);
+  }
+
+  // Leitura em faixa de crise: resumo e dica priorizam atendimento médico
+  const crisisId = crypto.randomUUID();
+  const crisisReading = await api("/api/readings", {
+    method: "POST",
+    token: bobToken,
+    body: { id: crisisId, systolic: 185, diastolic: 120, pulse: 92, timestamp: now },
+  });
+  assert.equal(crisisReading.status, 200);
+  const crisisInsight = await api("/api/ai/insight", { method: "POST", token: bobToken });
+  assert.equal(crisisInsight.status, 200);
+  assert.equal(crisisInsight.data.source, "local");
+  assert.match(crisisInsight.data.text, /crise hipertensiva/i);
+  assert.match(crisisInsight.data.text, /atendimento médico agora/i);
+  const crisisTips = await api("/api/ai/tips", { method: "POST", token: bobToken });
+  assert.equal(crisisTips.status, 200);
+  assert.equal(crisisTips.data.tips[4].title, "Procure atendimento agora");
+  assert.equal((await api(`/api/readings/${crisisId}`, { method: "DELETE", token: bobToken })).status, 200);
 
   console.log("Todos os testes de API passaram.");
 }
