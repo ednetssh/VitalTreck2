@@ -1,174 +1,226 @@
-import { BloodPressureReading, Medication, BPReminder, WeightReading } from '../types';
+import { BloodPressureReading, Medication, BPReminder, WeightReading, HealthTip } from '../types';
 
-const getAuthHeader = () => {
-  const token = localStorage.getItem('vitaltrack_token');
-  return token ? { 'Authorization': `Bearer ${token}` } : {};
+const TOKEN_KEY = 'vitaltrack_token';
+const USER_KEY = 'vitaltrack_user';
+const SESSION_EXPIRED_EVENT = 'vitaltrack:session-expired';
+
+export interface AuthUser {
+  id: number;
+  name: string;
+  email: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export const session = {
+  save(token: string, user: AuthUser) {
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(USER_KEY, JSON.stringify(user));
+  },
+  clear() {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  },
+  getToken(): string | null {
+    return localStorage.getItem(TOKEN_KEY);
+  },
+  getUser(): AuthUser | null {
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+        return parsed as AuthUser;
+      }
+    } catch {
+      // Dados corrompidos: trata como sessão inválida.
+    }
+    return null;
+  },
+  onSessionExpired(handler: () => void): () => void {
+    window.addEventListener(SESSION_EXPIRED_EVENT, handler);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, handler);
+  }
 };
 
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = await res.json();
+    if (data && typeof data.error === 'string' && data.error.trim()) return data.error;
+  } catch {
+    // Resposta sem JSON: usa a mensagem padrão.
+  }
+  return fallback;
+}
+
+function expireSession(): never {
+  session.clear();
+  window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  throw new ApiError('Sua sessão expirou. Entre novamente.', 401);
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  fallbackError = 'Não foi possível concluir a operação.'
+): Promise<T> {
+  const token = session.getToken();
+  const headers = new Headers(options.headers);
+  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch {
+    throw new ApiError('Sem conexão com o servidor. Verifique sua internet e tente novamente.', 0);
+  }
+
+  if (!res.ok) {
+    const message = await readErrorMessage(res, fallbackError);
+    if (res.status === 401 && token) expireSession();
+    throw new ApiError(message, res.status);
+  }
+
+  return res.json() as Promise<T>;
+}
+
 export const api = {
-  async register(data: any) {
-    const res = await fetch('/api/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    if (!res.ok) throw new Error((await res.json()).error);
-    return res.json();
+  register(data: { name: string; email: string; password: string }) {
+    return request<{ token: string; user: AuthUser }>(
+      '/api/register',
+      { method: 'POST', body: JSON.stringify(data) },
+      'Não foi possível criar a conta.'
+    );
   },
 
-  async login(data: any) {
-    const res = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    if (!res.ok) throw new Error((await res.json()).error);
-    return res.json();
+  login(data: { email: string; password: string }) {
+    return request<{ token: string; user: AuthUser }>(
+      '/api/login',
+      { method: 'POST', body: JSON.stringify(data) },
+      'Não foi possível entrar.'
+    );
   },
 
-  async getReadings(): Promise<BloodPressureReading[]> {
-    const res = await fetch('/api/readings', {
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to fetch readings');
-    return res.json();
+  getReadings() {
+    return request<BloodPressureReading[]>('/api/readings', {}, 'Não foi possível carregar as medições.');
   },
 
-  async addReading(reading: BloodPressureReading) {
-    const res = await fetch('/api/readings', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(reading)
-    });
-    if (!res.ok) throw new Error('Failed to add reading');
-    return res.json();
+  addReading(reading: BloodPressureReading) {
+    return request<{ success: boolean }>(
+      '/api/readings',
+      { method: 'POST', body: JSON.stringify(reading) },
+      'Não foi possível salvar a medição.'
+    );
   },
 
-  async deleteReading(id: string) {
-    const res = await fetch(`/api/readings/${id}`, {
-      method: 'DELETE',
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to delete reading');
-    return res.json();
+  deleteReading(id: string) {
+    return request<{ success: boolean }>(
+      `/api/readings/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Não foi possível excluir a medição.'
+    );
   },
 
-  async getMedications(): Promise<Medication[]> {
-    const res = await fetch('/api/medications', {
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to fetch medications');
-    return res.json();
+  getMedications() {
+    return request<Medication[]>('/api/medications', {}, 'Não foi possível carregar os medicamentos.');
   },
 
-  async addMedication(med: Medication) {
-    const res = await fetch('/api/medications', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(med)
-    });
-    if (!res.ok) throw new Error('Failed to add medication');
-    return res.json();
+  addMedication(med: Medication) {
+    return request<{ success: boolean }>(
+      '/api/medications',
+      { method: 'POST', body: JSON.stringify(med) },
+      'Não foi possível salvar o medicamento.'
+    );
   },
 
-  async updateMedication(med: Medication) {
-    const res = await fetch(`/api/medications/${med.id}`, {
-      method: 'PUT',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(med)
-    });
-    if (!res.ok) throw new Error('Failed to update medication');
-    return res.json();
+  updateMedication(med: Medication) {
+    return request<{ success: boolean }>(
+      `/api/medications/${encodeURIComponent(med.id)}`,
+      { method: 'PUT', body: JSON.stringify(med) },
+      'Não foi possível atualizar o medicamento.'
+    );
   },
 
-  async deleteMedication(id: string) {
-    const res = await fetch(`/api/medications/${id}`, {
-      method: 'DELETE',
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to delete medication');
-    return res.json();
+  deleteMedication(id: string) {
+    return request<{ success: boolean }>(
+      `/api/medications/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Não foi possível excluir o medicamento.'
+    );
   },
 
-  async getBPReminders(): Promise<BPReminder[]> {
-    const res = await fetch('/api/bp-reminders', {
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to fetch BP reminders');
-    return res.json();
+  getBPReminders() {
+    return request<BPReminder[]>('/api/bp-reminders', {}, 'Não foi possível carregar os lembretes.');
   },
 
-  async addBPReminder(reminder: BPReminder) {
-    const res = await fetch('/api/bp-reminders', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(reminder)
-    });
-    if (!res.ok) throw new Error('Failed to add BP reminder');
-    return res.json();
+  addBPReminder(reminder: BPReminder) {
+    return request<{ success: boolean }>(
+      '/api/bp-reminders',
+      { method: 'POST', body: JSON.stringify(reminder) },
+      'Não foi possível salvar o lembrete.'
+    );
   },
 
-  async updateBPReminder(reminder: BPReminder) {
-    const res = await fetch(`/api/bp-reminders/${reminder.id}`, {
-      method: 'PUT',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(reminder)
-    });
-    if (!res.ok) throw new Error('Failed to update BP reminder');
-    return res.json();
+  updateBPReminder(reminder: BPReminder) {
+    return request<{ success: boolean }>(
+      `/api/bp-reminders/${encodeURIComponent(reminder.id)}`,
+      { method: 'PUT', body: JSON.stringify(reminder) },
+      'Não foi possível atualizar o lembrete.'
+    );
   },
 
-  async deleteBPReminder(id: string) {
-    const res = await fetch(`/api/bp-reminders/${id}`, {
-      method: 'DELETE',
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to delete BP reminder');
-    return res.json();
+  deleteBPReminder(id: string) {
+    return request<{ success: boolean }>(
+      `/api/bp-reminders/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Não foi possível excluir o lembrete.'
+    );
   },
 
-  async getWeightReadings(): Promise<WeightReading[]> {
-    const res = await fetch('/api/weight', {
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to fetch weight readings');
-    return res.json();
+  getWeightReadings() {
+    return request<WeightReading[]>('/api/weight', {}, 'Não foi possível carregar os registros de peso.');
   },
 
-  async addWeightReading(reading: WeightReading) {
-    const res = await fetch('/api/weight', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        ...getAuthHeader()
-      },
-      body: JSON.stringify(reading)
-    });
-    if (!res.ok) throw new Error('Failed to add weight reading');
-    return res.json();
+  addWeightReading(reading: WeightReading) {
+    return request<{ success: boolean; bmi: number }>(
+      '/api/weight',
+      { method: 'POST', body: JSON.stringify(reading) },
+      'Não foi possível salvar o registro de peso.'
+    );
   },
 
-  async deleteWeightReading(id: string) {
-    const res = await fetch(`/api/weight/${id}`, {
-      method: 'DELETE',
-      headers: { ...getAuthHeader() }
-    });
-    if (!res.ok) throw new Error('Failed to delete weight reading');
-    return res.json();
+  deleteWeightReading(id: string) {
+    return request<{ success: boolean }>(
+      `/api/weight/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Não foi possível excluir o registro de peso.'
+    );
+  },
+
+  async getHealthInsight(): Promise<string> {
+    const data = await request<{ text: string }>(
+      '/api/ai/insight',
+      { method: 'POST' },
+      'Não foi possível gerar o insight agora.'
+    );
+    return data.text;
+  },
+
+  async getHealthTips(): Promise<HealthTip[]> {
+    const data = await request<{ tips: HealthTip[] }>(
+      '/api/ai/tips',
+      { method: 'POST' },
+      'Não foi possível gerar as dicas agora.'
+    );
+    return data.tips;
   }
 };

@@ -43,3 +43,9 @@ export interface WeightReading {
   bmi: number;
   timestamp: number;
 }
+
+export interface HealthTip {
+  title: string;
+  content: string;
+  category: string;
+}

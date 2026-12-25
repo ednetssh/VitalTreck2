@@ -32,7 +32,6 @@ import {
   Calculator,
   BarChart3
 } from 'lucide-react';
-import { GoogleGenAI, Type } from "@google/genai";
 import { 
   XAxis, 
   YAxis, 
@@ -48,12 +47,24 @@ import {
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { motion, AnimatePresence } from 'motion/react';
-import { BloodPressureReading, Medication, MedicationReminder, BPReminder, WeightReading } from './types';
+import { BloodPressureReading, Medication, BPReminder, WeightReading, HealthTip } from './types';
 import { getBPStatus, formatBP } from './utils';
-import { api } from './services/api';
+import { api, ApiError, session } from './services/api';
+
+const errorMessage = (error: unknown, fallback: string) =>
+  error instanceof Error && error.message ? error.message : fallback;
+
+const showBrowserNotification = (title: string, options: NotificationOptions) => {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    new Notification(title, options);
+  } catch (error) {
+    console.warn('Este navegador não conseguiu mostrar a notificação.', error);
+  }
+};
 
 export default function App() {
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<{ id: number; name: string; email: string } | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
@@ -79,8 +90,13 @@ export default function App() {
   const [bpReminders, setBPReminders] = useState<BPReminder[]>([]);
   const [weightReadings, setWeightReadings] = useState<WeightReading[]>([]);
   const [activeTab, setActiveTab] = useState<'bp' | 'meds' | 'tips' | 'weight' | 'history'>('bp');
-  const [healthTips, setHealthTips] = useState<{title: string, content: string, category: string}[]>([]);
+  const [healthTips, setHealthTips] = useState<HealthTip[]>([]);
   const [isGeneratingTips, setIsGeneratingTips] = useState(false);
+  const [tipsError, setTipsError] = useState('');
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(
+    () => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')
+  );
+  const [dismissedAlertId, setDismissedAlertId] = useState<string | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isMedFormOpen, setIsMedFormOpen] = useState(false);
   const [isBPReminderFormOpen, setIsBPReminderFormOpen] = useState(false);
@@ -122,17 +138,43 @@ export default function App() {
       default: return <Lightbulb className="w-5 h-5" />;
     }
   };
+  function resetSession() {
+    session.clear();
+    setUser(null);
+    setReadings([]);
+    setMedications([]);
+    setBPReminders([]);
+    setWeightReadings([]);
+    setHealthTips([]);
+    setTipsError('');
+    setAiInsight(null);
+    setDismissedAlertId(null);
+    setAuthForm({ name: '', email: '', password: '' });
+    setAuthError('');
+    setActiveTab('bp');
+    setIsFormOpen(false);
+    setIsMedFormOpen(false);
+    setIsWeightFormOpen(false);
+    setIsBPReminderFormOpen(false);
+  }
+
   useEffect(() => {
-    const savedUser = localStorage.getItem('vitaltrack_user');
-    const token = localStorage.getItem('vitaltrack_token');
+    const savedUser = session.getUser();
+    const token = session.getToken();
     if (savedUser && token) {
-      setUser(JSON.parse(savedUser));
+      setUser(savedUser);
       fetchReadings();
       fetchMedications();
       fetchBPReminders();
       fetchWeightReadings();
+    } else if (savedUser || token) {
+      session.clear();
     }
     setIsAuthLoading(false);
+  }, []);
+
+  useEffect(() => {
+    return session.onSessionExpired(() => resetSession());
   }, []);
 
   const fetchReadings = async () => {
@@ -184,12 +226,9 @@ export default function App() {
           const lastTakenDate = med.lastTaken ? format(new Date(med.lastTaken), 'yyyy-MM-dd') : '';
           
           if (lastTakenDate !== today) {
-            if ("Notification" in window && Notification.permission === "granted") {
-              new Notification(`Hora do seu remédio: ${med.name}`, {
-                body: `Dose: ${med.dosage}`,
-                icon: '/favicon.ico'
-              });
-            }
+            showBrowserNotification(`Hora do seu remédio: ${med.name}`, {
+              body: `Dose: ${med.dosage}`
+            });
           }
         }
       });
@@ -201,9 +240,8 @@ export default function App() {
           
           if (lastNotifiedDate !== today) {
             if ("Notification" in window && Notification.permission === "granted") {
-              new Notification(`Hora de medir sua pressão!`, {
-                body: `Mantenha seu controle em dia.`,
-                icon: '/favicon.ico'
+              showBrowserNotification(`Hora de medir sua pressão!`, {
+                body: `Mantenha seu controle em dia.`
               });
               // Update last notified to avoid multiple notifications in the same minute
               markBPReminderAsNotified(reminder);
@@ -215,6 +253,24 @@ export default function App() {
 
     return () => clearInterval(interval);
   }, [medications, bpReminders]);
+
+  const ensureNotificationPermission = async () => {
+    if (typeof Notification === 'undefined') {
+      setNotificationPermission('unsupported');
+      return false;
+    }
+    if (Notification.permission !== 'default') {
+      setNotificationPermission(Notification.permission);
+      return Notification.permission === 'granted';
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      setNotificationPermission(permission);
+      return permission === 'granted';
+    } catch {
+      return false;
+    }
+  };
 
   const markBPReminderAsNotified = async (reminder: BPReminder) => {
     const updated = { ...reminder, lastNotified: Date.now() };
@@ -235,69 +291,78 @@ export default function App() {
     };
 
     try {
+      await ensureNotificationPermission();
       await api.addBPReminder(newReminder);
-      setBPReminders([newReminder, ...bpReminders]);
+      setBPReminders(prev => [newReminder, ...prev]);
       setBPReminderTime('08:00');
       setIsBPReminderFormOpen(false);
     } catch (error) {
-      alert("Erro ao salvar lembrete");
+      alert(errorMessage(error, "Erro ao salvar lembrete"));
     }
   };
 
   const toggleBPReminder = async (reminder: BPReminder) => {
     const updated = { ...reminder, isActive: !reminder.isActive };
     try {
+      if (updated.isActive) await ensureNotificationPermission();
       await api.updateBPReminder(updated);
-      setBPReminders(bpReminders.map(r => r.id === reminder.id ? updated : r));
+      setBPReminders(prev => prev.map(r => r.id === reminder.id ? updated : r));
     } catch (error) {
-      alert("Erro ao atualizar lembrete");
+      alert(errorMessage(error, "Erro ao atualizar lembrete"));
     }
   };
 
   const deleteBPReminder = async (id: string) => {
     try {
       await api.deleteBPReminder(id);
-      setBPReminders(bpReminders.filter(r => r.id !== id));
+      setBPReminders(prev => prev.filter(r => r.id !== id));
     } catch (error) {
-      alert("Erro ao excluir lembrete");
+      alert(errorMessage(error, "Erro ao excluir lembrete"));
     }
   };
 
-  useEffect(() => {
-    if ("Notification" in window && Notification.permission === "default") {
-      Notification.requestPermission();
-    }
-  }, []);
-
   const addMedication = async (e: React.FormEvent) => {
     e.preventDefault();
+    const name = medName.trim();
+    const dosage = medDosage.trim();
+    if (!name) {
+      alert("Informe o nome do medicamento.");
+      return;
+    }
+    if (!dosage) {
+      alert("Informe a dosagem do medicamento.");
+      return;
+    }
+
     const newMed: Medication = {
       id: crypto.randomUUID(),
-      name: medName,
-      dosage: medDosage,
+      name,
+      dosage,
       time: medTime,
       isActive: true
     };
 
     try {
+      await ensureNotificationPermission();
       await api.addMedication(newMed);
-      setMedications([newMed, ...medications]);
+      setMedications(prev => [newMed, ...prev]);
       setMedName('');
       setMedDosage('');
       setMedTime('08:00');
       setIsMedFormOpen(false);
     } catch (error) {
-      alert("Erro ao salvar medicamento");
+      alert(errorMessage(error, "Erro ao salvar medicamento"));
     }
   };
 
   const toggleMedication = async (med: Medication) => {
     const updated = { ...med, isActive: !med.isActive };
     try {
+      if (updated.isActive) await ensureNotificationPermission();
       await api.updateMedication(updated);
-      setMedications(medications.map(m => m.id === med.id ? updated : m));
+      setMedications(prev => prev.map(m => m.id === med.id ? updated : m));
     } catch (error) {
-      alert("Erro ao atualizar medicamento");
+      alert(errorMessage(error, "Erro ao atualizar medicamento"));
     }
   };
 
@@ -305,18 +370,18 @@ export default function App() {
     const updated = { ...med, lastTaken: Date.now() };
     try {
       await api.updateMedication(updated);
-      setMedications(medications.map(m => m.id === med.id ? updated : m));
+      setMedications(prev => prev.map(m => m.id === med.id ? updated : m));
     } catch (error) {
-      alert("Erro ao marcar como tomado");
+      alert(errorMessage(error, "Erro ao marcar como tomado"));
     }
   };
 
   const deleteMedication = async (id: string) => {
     try {
       await api.deleteMedication(id);
-      setMedications(medications.filter(m => m.id !== id));
+      setMedications(prev => prev.filter(m => m.id !== id));
     } catch (error) {
-      alert("Erro ao excluir medicamento");
+      alert(errorMessage(error, "Erro ao excluir medicamento"));
     }
   };
 
@@ -328,126 +393,138 @@ export default function App() {
         ? await api.login({ email: authForm.email, password: authForm.password })
         : await api.register(authForm);
       
-      localStorage.setItem('vitaltrack_token', data.token);
-      localStorage.setItem('vitaltrack_user', JSON.stringify(data.user));
+      session.save(data.token, data.user);
+      setReadings([]);
+      setMedications([]);
+      setBPReminders([]);
+      setWeightReadings([]);
+      setHealthTips([]);
+      setTipsError('');
+      setAiInsight(null);
+      setDismissedAlertId(null);
+      setActiveTab('bp');
+      setAuthForm({ name: '', email: '', password: '' });
       setUser(data.user);
       fetchReadings();
-    } catch (err: any) {
-      setAuthError(err.message || "Erro na autenticação");
+      fetchMedications();
+      fetchBPReminders();
+      fetchWeightReadings();
+    } catch (err) {
+      setAuthError(errorMessage(err, "Erro na autenticação"));
     }
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('vitaltrack_token');
-    localStorage.removeItem('vitaltrack_user');
-    setUser(null);
-    setReadings([]);
-    setAiInsight(null);
+    resetSession();
   };
 
   const addReading = async (e: React.FormEvent) => {
     e.preventDefault();
+    const sys = parseInt(systolic, 10);
+    const dia = parseInt(diastolic, 10);
+    const pul = parseInt(pulse, 10);
+
+    if (!Number.isInteger(sys) || sys < 50 || sys > 300) {
+      alert("A pressão sistólica deve estar entre 50 e 300 mmHg.");
+      return;
+    }
+    if (!Number.isInteger(dia) || dia < 30 || dia > 200) {
+      alert("A pressão diastólica deve estar entre 30 e 200 mmHg.");
+      return;
+    }
+    if (sys <= dia) {
+      alert("A pressão sistólica deve ser maior que a diastólica.");
+      return;
+    }
+    if (!Number.isInteger(pul) || pul < 30 || pul > 250) {
+      alert("O pulso deve estar entre 30 e 250 batimentos por minuto.");
+      return;
+    }
+
     const newReading: BloodPressureReading = {
       id: crypto.randomUUID(),
-      systolic: parseInt(systolic),
-      diastolic: parseInt(diastolic),
-      pulse: parseInt(pulse),
+      systolic: sys,
+      diastolic: dia,
+      pulse: pul,
       timestamp: Date.now(),
       notes: notes.trim() || undefined
     };
 
     try {
       await api.addReading(newReading);
-      setReadings([newReading, ...readings]);
+      setReadings(prev => [newReading, ...prev]);
       setSystolic('');
       setDiastolic('');
       setPulse('');
       setNotes('');
       setIsFormOpen(false);
     } catch (error) {
-      alert("Erro ao salvar medição");
+      alert(errorMessage(error, "Erro ao salvar medição"));
     }
   };
 
   const deleteReading = async (id: string) => {
     try {
       await api.deleteReading(id);
-      setReadings(readings.filter(r => r.id !== id));
+      setReadings(prev => prev.filter(r => r.id !== id));
     } catch (error) {
-      alert("Erro ao excluir medição");
+      alert(errorMessage(error, "Erro ao excluir medição"));
     }
   };
 
   const addWeightReading = async (e: React.FormEvent) => {
     e.preventDefault();
     const w = parseFloat(weight);
-    const h = parseFloat(height) / 100; // cm to m
+    const hCm = parseFloat(height);
+    if (!Number.isFinite(w) || w < 20 || w > 500) {
+      alert("O peso deve estar entre 20 e 500 kg.");
+      return;
+    }
+    if (!Number.isFinite(hCm) || hCm < 50 || hCm > 250) {
+      alert("A altura deve estar entre 50 e 250 cm.");
+      return;
+    }
+    const h = hCm / 100; // cm to m
     const bmi = w / (h * h);
 
     const newReading: WeightReading = {
       id: crypto.randomUUID(),
       weight: w,
-      height: parseFloat(height),
+      height: hCm,
       bmi: parseFloat(bmi.toFixed(1)),
       timestamp: Date.now()
     };
 
     try {
-      await api.addWeightReading(newReading);
-      setWeightReadings([newReading, ...weightReadings]);
+      const result = await api.addWeightReading(newReading);
+      setWeightReadings(prev => [{ ...newReading, bmi: result.bmi }, ...prev]);
       setWeight('');
+      setHeight('');
       setIsWeightFormOpen(false);
     } catch (error) {
-      alert("Erro ao salvar peso");
+      alert(errorMessage(error, "Erro ao salvar registro de peso"));
     }
   };
 
   const deleteWeightReading = async (id: string) => {
     try {
       await api.deleteWeightReading(id);
-      setWeightReadings(weightReadings.filter(r => r.id !== id));
+      setWeightReadings(prev => prev.filter(r => r.id !== id));
     } catch (error) {
-      alert("Erro ao excluir registro de peso");
+      alert(errorMessage(error, "Erro ao excluir registro de peso"));
     }
   };
 
   const generateHealthTips = async () => {
     setIsGeneratingTips(true);
+    setTipsError('');
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
-      const model = "gemini-3-flash-preview";
-      
-      const dataSummary = readings.slice(0, 5).map(r => 
-        `Pressão: ${r.systolic}/${r.diastolic}`
-      ).join(', ');
-
-      const response = await ai.models.generateContent({
-        model,
-        contents: `Com base nestes dados de pressão arterial: ${dataSummary || 'Nenhum dado ainda'}, gere 5 dicas de saúde personalizadas e práticas para o usuário ${user?.name}. 
-        As dicas devem ser divididas em categorias como Alimentação, Exercícios, Sono, Estresse e Geral.
-        Retorne em formato JSON.`,
-        config: {
-          systemInstruction: "Você é um consultor de saúde proativo. Suas dicas são baseadas em evidências, práticas e motivadoras.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                content: { type: Type.STRING },
-                category: { type: Type.STRING, description: "Alimentação, Exercícios, Sono, Estresse ou Geral" }
-              },
-              required: ["title", "content", "category"]
-            }
-          }
-        }
-      });
-
-      const tips = JSON.parse(response.text || "[]");
+      const tips = await api.getHealthTips();
       setHealthTips(tips);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return;
       console.error("Error generating health tips:", error);
+      setTipsError(errorMessage(error, "Não foi possível gerar as dicas agora."));
     } finally {
       setIsGeneratingTips(false);
     }
@@ -458,32 +535,28 @@ export default function App() {
     
     setIsGeneratingInsight(true);
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
-      const model = "gemini-3-flash-preview";
-      
-      const dataSummary = readings.slice(0, 10).map(r => 
-        `Data: ${format(r.timestamp, 'dd/MM/yyyy HH:mm')}, Pressão: ${r.systolic}/${r.diastolic}, Pulso: ${r.pulse}`
-      ).join('\n');
-
-      const response = await ai.models.generateContent({
-        model,
-        contents: `Analise estes dados de pressão arterial do usuário ${user?.name} e forneça um resumo amigável e conselhos de saúde (em Português do Brasil). 
-        Seja breve, encorajador e lembre que você é uma IA e não substitui um médico.
-        
-        Dados recentes:
-        ${dataSummary}`,
-        config: {
-          systemInstruction: "Você é um assistente de saúde especializado em monitoramento de pressão arterial. Seu tom é profissional, empático e informativo."
-        }
-      });
-
-      setAiInsight(response.text || "Não foi possível gerar insights no momento.");
+      const text = await api.getHealthInsight();
+      setAiInsight(text);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return;
       console.error("Error generating insight:", error);
-      setAiInsight("Ocorreu um erro ao conectar com a IA. Verifique sua conexão.");
+      setAiInsight(errorMessage(error, "Não foi possível gerar o insight agora."));
     } finally {
       setIsGeneratingInsight(false);
     }
+  };
+
+  const openQuickAdd = () => {
+    if (activeTab === 'weight') {
+      setIsWeightFormOpen(true);
+      return;
+    }
+    if (activeTab === 'meds') {
+      setIsMedFormOpen(true);
+      return;
+    }
+    if (activeTab !== 'bp') setActiveTab('bp');
+    setIsFormOpen(true);
   };
 
   const stats = useMemo(() => {
@@ -540,7 +613,7 @@ export default function App() {
                 <Heart className="w-10 h-10 text-white" />
               </motion.div>
               <h1 className="text-3xl font-bold text-slate-900 dark:text-white tracking-tight">VitalTrack</h1>
-              <p className="text-slate-500 dark:text-slate-400 text-sm font-medium">Premium Cardiovascular Health</p>
+              <p className="text-slate-500 dark:text-slate-400 text-sm font-medium">Controle de Pressão Arterial</p>
             </div>
 
             <div className="flex bg-slate-100 dark:bg-white/5 p-1.5 rounded-2xl mb-8 neumorph-inset">
@@ -567,6 +640,8 @@ export default function App() {
                     <input 
                       type="text" 
                       required
+                      minLength={2}
+                      maxLength={100}
                       placeholder="Seu nome"
                       value={authForm.name}
                       onChange={(e) => setAuthForm({...authForm, name: e.target.value})}
@@ -583,6 +658,8 @@ export default function App() {
                   <input 
                     type="email" 
                     required
+                    maxLength={254}
+                    autoComplete="email"
                     placeholder="seu@email.com"
                     value={authForm.email}
                     onChange={(e) => setAuthForm({...authForm, email: e.target.value})}
@@ -598,12 +675,18 @@ export default function App() {
                   <input 
                     type="password" 
                     required
+                    minLength={authMode === 'register' ? 8 : undefined}
+                    maxLength={128}
+                    autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                     placeholder="••••••••"
                     value={authForm.password}
                     onChange={(e) => setAuthForm({...authForm, password: e.target.value})}
                     className="w-full bg-slate-50 dark:bg-white/5 border border-transparent dark:border-white/5 rounded-2xl p-3.5 pl-11 text-sm focus:ring-2 focus:ring-red-500 text-slate-900 dark:text-white transition-all neumorph-inset"
                   />
                 </div>
+                {authMode === 'register' && (
+                  <p className="text-[10px] text-slate-400 dark:text-slate-500 ml-1">Use pelo menos 8 caracteres.</p>
+                )}
               </div>
 
               {authError && (
@@ -661,7 +744,8 @@ export default function App() {
               <LogOut className="w-5 h-5" />
             </button>
             <button 
-              onClick={() => activeTab === 'bp' ? setIsFormOpen(true) : setIsMedFormOpen(true)}
+              onClick={openQuickAdd}
+              title="Novo registro"
               className="bg-slate-900 dark:bg-white text-white dark:text-slate-900 p-2 rounded-full hover:bg-slate-800 dark:hover:bg-slate-100 transition-colors shadow-lg shadow-slate-200 dark:shadow-none"
             >
               <Plus className="w-6 h-6" />
@@ -932,7 +1016,7 @@ export default function App() {
               <h3 className="text-slate-500 dark:text-slate-400 text-xs font-bold uppercase tracking-widest mb-1">Peso Atual</h3>
               <div className="flex items-baseline gap-2">
                 <span className="text-5xl font-bold text-slate-900 dark:text-white tracking-tighter">
-                  {weightReadings[0]?.weight || '--'}
+                  {weightReadings[0]?.weight ?? '--'}
                 </span>
                 <span className="text-slate-400 font-bold">kg</span>
               </div>
@@ -959,7 +1043,7 @@ export default function App() {
               <h3 className="text-slate-500 dark:text-slate-400 text-xs font-bold uppercase tracking-widest mb-1">Seu IMC</h3>
               <div className="flex items-baseline gap-2">
                 <span className="text-5xl font-bold text-slate-900 dark:text-white tracking-tighter">
-                  {weightReadings[0]?.bmi || '--'}
+                  {weightReadings[0]?.bmi ?? '--'}
                 </span>
               </div>
               <div className="mt-4">
@@ -996,7 +1080,7 @@ export default function App() {
                       </div>
                       <div>
                         <p className="font-bold text-slate-900 dark:text-white">{r.weight} kg</p>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">{format(r.timestamp, 'dd MMM, yyyy')}</p>
+                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">{format(r.timestamp, 'dd MMM, yyyy', { locale: ptBR })}</p>
                       </div>
                     </div>
                     <div className="flex items-center gap-4">
@@ -1025,7 +1109,7 @@ export default function App() {
                 <div className="bg-red-50 dark:bg-white/5 p-2 rounded-xl">
                   <BarChart3 className="w-5 h-5 text-red-500" />
                 </div>
-                Análise Semanal
+                Evolução da Pressão
               </h3>
             </div>
             <div className="h-72 w-full">
@@ -1088,7 +1172,7 @@ export default function App() {
                       </div>
                       <div className="flex items-center gap-4 mt-1.5">
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-1">
-                          <Calendar className="w-3 h-3" /> {format(reading.timestamp, 'dd MMM, yyyy')}
+                          <Calendar className="w-3 h-3" /> {format(reading.timestamp, 'dd MMM, yyyy', { locale: ptBR })}
                         </span>
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-1">
                           <Clock className="w-3 h-3" /> {format(reading.timestamp, 'HH:mm')}
@@ -1113,6 +1197,29 @@ export default function App() {
       ) : activeTab === 'meds' ? (
         /* Lembretes Tab Content */
           <div className="space-y-8">
+            {notificationPermission !== 'granted' && (
+              <div className="premium-card p-5 flex flex-col sm:flex-row sm:items-center gap-4 justify-between">
+                <div className="flex items-start gap-3">
+                  <Bell className="w-5 h-5 text-indigo-500 mt-0.5 shrink-0" />
+                  <p className="text-xs text-slate-600 dark:text-slate-300 font-medium leading-relaxed">
+                    {notificationPermission === 'denied'
+                      ? 'As notificações estão bloqueadas neste navegador. Libere nas configurações do site para receber os avisos.'
+                      : notificationPermission === 'unsupported'
+                        ? 'Este navegador não oferece notificações. Os lembretes continuam salvos, mas os avisos só aparecem aqui dentro.'
+                        : 'Ative as notificações para ser avisado no horário dos lembretes. O site precisa estar aberto para o aviso tocar.'}
+                  </p>
+                </div>
+                {notificationPermission === 'default' && (
+                  <button
+                    onClick={() => { void ensureNotificationPermission(); }}
+                    className="shrink-0 text-xs font-bold uppercase tracking-widest px-4 py-2.5 rounded-xl bg-indigo-500 text-white hover:bg-indigo-600 transition-colors"
+                  >
+                    Ativar notificações
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* BP Reminders Section */}
             <div className="space-y-4">
               <div className="flex items-center justify-between px-1">
@@ -1158,7 +1265,7 @@ export default function App() {
                         </button>
                         <button 
                           onClick={() => deleteBPReminder(reminder.id)}
-                          className="p-3 text-slate-300 hover:text-red-500 rounded-2xl transition-all opacity-0 group-hover:opacity-100"
+                          className="p-3 text-slate-300 hover:text-red-500 rounded-2xl transition-all opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                         >
                           <Trash2 className="w-5 h-5" />
                         </button>
@@ -1214,7 +1321,7 @@ export default function App() {
                               <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                                 <Timer className="w-4 h-4 text-indigo-500" /> {med.time}
                               </span>
-                              {med.lastTaken && (
+                              {med.lastTaken && format(med.lastTaken, 'yyyy-MM-dd') === format(Date.now(), 'yyyy-MM-dd') && (
                                 <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold uppercase tracking-widest flex items-center gap-1">
                                   <CheckCircle2 className="w-3 h-3" /> Tomado hoje às {format(med.lastTaken, 'HH:mm')}
                                 </span>
@@ -1240,7 +1347,7 @@ export default function App() {
                           </button>
                           <button 
                             onClick={() => deleteMedication(med.id)}
-                            className="p-3 text-slate-300 hover:text-red-500 rounded-2xl transition-all opacity-0 group-hover:opacity-100"
+                            className="p-3 text-slate-300 hover:text-red-500 rounded-2xl transition-all opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                           >
                             <Trash2 className="w-5 h-5" />
                           </button>
@@ -1269,6 +1376,12 @@ export default function App() {
                 <Sparkles className={`w-6 h-6 ${isGeneratingTips ? 'animate-pulse' : ''}`} />
               </button>
             </div>
+
+            {tipsError && (
+              <div className="bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 p-4 rounded-2xl text-xs font-bold flex items-center gap-2 border border-red-100 dark:border-red-900/30">
+                <AlertCircle className="w-4 h-4 shrink-0" /> {tipsError}
+              </div>
+            )}
 
             {isGeneratingTips && healthTips.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-24 space-y-6">
@@ -1358,6 +1471,10 @@ export default function App() {
                         <input 
                           type="number" 
                           required
+                          min={50}
+                          max={300}
+                          step={1}
+                          inputMode="numeric"
                           placeholder="120"
                           value={systolic}
                           onChange={(e) => setSystolic(e.target.value)}
@@ -1372,6 +1489,10 @@ export default function App() {
                         <input 
                           type="number" 
                           required
+                          min={30}
+                          max={200}
+                          step={1}
+                          inputMode="numeric"
                           placeholder="80"
                           value={diastolic}
                           onChange={(e) => setDiastolic(e.target.value)}
@@ -1388,6 +1509,10 @@ export default function App() {
                       <input 
                         type="number" 
                         required
+                        min={30}
+                        max={250}
+                        step={1}
+                        inputMode="numeric"
                         placeholder="72"
                         value={pulse}
                         onChange={(e) => setPulse(e.target.value)}
@@ -1400,6 +1525,7 @@ export default function App() {
                   <div className="space-y-2">
                     <label className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest ml-1">Notas (Opcional)</label>
                     <textarea 
+                      maxLength={500}
                       placeholder="Ex: Após exercício, em jejum..."
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
@@ -1422,7 +1548,7 @@ export default function App() {
 
       {/* Floating Alert for High Readings */}
       <AnimatePresence>
-        {stats && (stats.latest.systolic >= 140 || stats.latest.diastolic >= 90) && (
+        {stats && dismissedAlertId !== stats.latest.id && (stats.latest.systolic >= 140 || stats.latest.diastolic >= 90) && (
           <motion.div 
             initial={{ opacity: 0, y: 50 }}
             animate={{ opacity: 1, y: 0 }}
@@ -1435,10 +1561,12 @@ export default function App() {
                 <p className="text-[10px] opacity-90 leading-tight">Sua última leitura indica hipertensão. Considere descansar e monitorar novamente em breve. Se persistir, consulte um médico.</p>
               </div>
               <button 
-                onClick={() => {}} 
+                onClick={() => setDismissedAlertId(stats.latest.id)} 
+                title="Fechar aviso"
+                aria-label="Fechar aviso de pressão elevada"
                 className="p-1 hover:bg-white/20 rounded-lg"
               >
-                <ChevronRight className="w-5 h-5" />
+                <ChevronRight className="w-5 h-5 rotate-45" />
               </button>
             </div>
           </motion.div>
@@ -1479,6 +1607,7 @@ export default function App() {
                       <input 
                         type="text" 
                         required
+                        maxLength={100}
                         placeholder="Ex: Losartana"
                         value={medName}
                         onChange={(e) => setMedName(e.target.value)}
@@ -1494,6 +1623,7 @@ export default function App() {
                       <input 
                         type="text" 
                         required
+                        maxLength={80}
                         placeholder="Ex: 50mg"
                         value={medDosage}
                         onChange={(e) => setMedDosage(e.target.value)}
@@ -1565,6 +1695,9 @@ export default function App() {
                       <input 
                         type="number" 
                         step="0.1"
+                        min={20}
+                        max={500}
+                        inputMode="decimal"
                         required
                         placeholder="70.5"
                         value={weight}
@@ -1580,6 +1713,10 @@ export default function App() {
                     <div className="relative">
                       <input 
                         type="number" 
+                        min={50}
+                        max={250}
+                        step="1"
+                        inputMode="numeric"
                         required
                         placeholder="175"
                         value={height}

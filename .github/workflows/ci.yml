@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Compilar e testar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Preparar o Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Conferir tipos do TypeScript
+        run: npm run lint
+
+      - name: Compilar a interface
+        run: npm run build
+
+      - name: Garantir que produção exige JWT_SECRET
+        run: |
+          if NODE_ENV=production PORT=3988 DATABASE_PATH="$RUNNER_TEMP/guard.db" npx tsx server.ts; then
+            echo "O servidor iniciou sem JWT_SECRET em produção." >&2
+            exit 1
+          else
+            echo "OK: o servidor recusou iniciar sem segredo em produção."
+          fi
+
+      - name: Testar a API e o servidor
+        run: npm test
