@@ -9,13 +9,17 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:mobile": "vite build --mode mobile",
+    "android:sync": "npm run build:mobile && cap sync android",
     "start": "tsx server.ts",
-    "test": "node tests/smoke.mjs",
+    "test": "node tests/smoke.mjs && tsx tests/mobile-local.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
     "@google/genai": "^1.29.0",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
@@ -35,6 +39,7 @@
     "vite": "^6.2.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.2.1",
     "@types/bcryptjs": "^2.4.6",
     "@types/express": "^4.17.21",
     "@types/jsonwebtoken": "^9.0.10",

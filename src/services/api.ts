@@ -1,4 +1,5 @@
 import { BloodPressureReading, Medication, BPReminder, WeightReading, HealthTip } from '../types';
+import { mobileApi } from './mobileApi';
 
 const TOKEN_KEY = 'vitaltrack_token';
 const USER_KEY = 'vitaltrack_user';
@@ -20,6 +21,27 @@ export interface HealthInsightResult {
 export interface HealthTipsResult {
   tips: HealthTip[];
   source: AiSource;
+}
+
+export interface ApiClient {
+  register(data: { name: string; email: string; password: string }): Promise<{ token: string; user: AuthUser }>;
+  login(data: { email: string; password: string }): Promise<{ token: string; user: AuthUser }>;
+  getReadings(): Promise<BloodPressureReading[]>;
+  addReading(reading: BloodPressureReading): Promise<{ success: boolean }>;
+  deleteReading(id: string): Promise<{ success: boolean }>;
+  getMedications(): Promise<Medication[]>;
+  addMedication(med: Medication): Promise<{ success: boolean }>;
+  updateMedication(med: Medication): Promise<{ success: boolean }>;
+  deleteMedication(id: string): Promise<{ success: boolean }>;
+  getBPReminders(): Promise<BPReminder[]>;
+  addBPReminder(reminder: BPReminder): Promise<{ success: boolean }>;
+  updateBPReminder(reminder: BPReminder): Promise<{ success: boolean }>;
+  deleteBPReminder(id: string): Promise<{ success: boolean }>;
+  getWeightReadings(): Promise<WeightReading[]>;
+  addWeightReading(reading: WeightReading): Promise<{ success: boolean; bmi: number }>;
+  deleteWeightReading(id: string): Promise<{ success: boolean }>;
+  getHealthInsight(): Promise<HealthInsightResult>;
+  getHealthTips(): Promise<HealthTipsResult>;
 }
 
 export class ApiError extends Error {
@@ -105,7 +127,8 @@ async function request<T>(
   return res.json() as Promise<T>;
 }
 
-export const api = {
+// Modo site/servidor: conversa com a API Express.
+const remoteApi: ApiClient = {
   register(data: { name: string; email: string; password: string }) {
     return request<{ token: string; user: AuthUser }>(
       '/api/register',
@@ -234,3 +257,9 @@ export const api = {
     );
   }
 };
+
+// O build do aplicativo Android (vite --mode mobile) usa o modo offline:
+// os dados ficam no próprio aparelho e a VitalIA roda com a análise local.
+const IS_MOBILE_BUILD = typeof __MOBILE_BUILD__ !== 'undefined' && __MOBILE_BUILD__;
+
+export const api: ApiClient = IS_MOBILE_BUILD ? mobileApi : remoteApi;
