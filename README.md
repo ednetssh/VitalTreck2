@@ -1,8 +1,23 @@
 # VitalTrack - Controle de Pressão Arterial
 
-Aplicativo web em português para acompanhar pressão arterial, peso, IMC, medicamentos e lembretes de saúde, com dicas e resumos inteligentes que funcionam sem nenhuma chave de API (e com Google Gemini opcional).
+Aplicativo web e Android (APK) em português para acompanhar pressão arterial, peso, IMC, medicamentos e lembretes de saúde, com dicas e resumos inteligentes que funcionam sem nenhuma chave de API (e com Google Gemini opcional).
 
 > **Aviso:** o VitalTrack é uma ferramenta de organização pessoal e não substitui orientação médica. Em caso de sintomas ou dúvidas sobre tratamento, procure um profissional de saúde.
+
+## Telas do aplicativo
+
+Capturas reais do app em modo demonstração, com dados de exemplo da Maria (118/76 na última medição, 73,4 kg e IMC 24,8).
+
+![Visão geral do VitalTrack com as funções e as telas de painel de pressão, gráfico de tendência, peso e IMC e dicas da VitalIA](docs/imagens/vitaltrack-apresentacao.png)
+
+![Quatro telas do app: painel de pressão, gráfico de tendência, peso e IMC e dicas da VitalIA](docs/imagens/vitaltrack-telas-celular.png)
+
+- **Painel de pressão:** mostra a última medição com classificação automática, a média geral e o pulso médio. No exemplo, a última leitura está normal (118/76), a média do período ficou em 139/88 e o pulso médio em 79 BPM.
+- **Gráfico de tendência:** a linha vermelha é a pressão sistólica e a azul é a diastólica. No exemplo, as duas caem ao longo dos dias.
+- **Peso e IMC:** mostra o peso atual, quanto mudou desde o último registro, o IMC com faixa colorida e o histórico de peso.
+- **Dicas da VitalIA:** cinco dicas personalizadas com base nos registros, nas categorias Alimentação, Exercícios, Sono, Estresse e Geral, geradas no próprio aparelho sem chave de API.
+
+As imagens ficam na pasta [`docs/imagens/`](docs/imagens/) do repositório.
 
 ## Funcionalidades
 
@@ -10,7 +25,7 @@ Aplicativo web em português para acompanhar pressão arterial, peso, IMC, medic
 - **Pressão arterial:** registro de sistólica, diastólica, pulso e observações, com classificação automática, médias, gráfico de tendência e histórico.
 - **Peso e IMC:** registro de peso e altura; o IMC é sempre calculado pelo app (no servidor ou no próprio aparelho, no modo Android).
 - **Lembretes:** horários para medir a pressão e tomar medicamentos, com notificação do navegador quando o site está aberto.
-- **VitalIA:** resumo das últimas medições e cinco dicas de saúde personalizadas. Funciona sem nenhuma chave de API: o próprio servidor monta a análise com regras de saúde e os seus dados. Se você configurar uma chave do Google Gemini, as respostas passam a ser geradas por ele.
+- **VitalIA:** resumo das últimas medições e cinco dicas de saúde personalizadas. Funciona sem nenhuma chave de API: o app monta a análise com regras de saúde e os seus dados (no servidor ou no próprio aparelho, no modo Android). Se você configurar uma chave do Google Gemini, as respostas do site passam a ser geradas por ele.
 - **Tema claro e escuro**, layout adaptado para celular.
 
 ## Tecnologias
@@ -150,6 +165,7 @@ src/utils.ts           Classificação da pressão e formatação
 src/index.css          Estilos e tema
 capacitor.config.ts    Configuração do app Android (Capacitor)
 android/               Projeto Android gerado pelo Capacitor
+docs/imagens/          Capturas reais das telas usadas no README
 tests/smoke.mjs        Testes automáticos da API e do servidor
 tests/mobile-local.ts  Testes automáticos do modo celular offline
 .github/workflows/     Compilação, testes e APK automáticos no GitHub Actions
