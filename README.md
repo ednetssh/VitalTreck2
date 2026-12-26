@@ -8,7 +8,7 @@ Aplicativo web em português para acompanhar pressão arterial, peso, IMC, medic
 
 - **Contas de usuário:** cadastro e login com senha protegida por hash e sessão com validade de 7 dias.
 - **Pressão arterial:** registro de sistólica, diastólica, pulso e observações, com classificação automática, médias, gráfico de tendência e histórico.
-- **Peso e IMC:** registro de peso e altura; o IMC é sempre calculado no servidor.
+- **Peso e IMC:** registro de peso e altura; o IMC é sempre calculado pelo app (no servidor ou no próprio aparelho, no modo Android).
 - **Lembretes:** horários para medir a pressão e tomar medicamentos, com notificação do navegador quando o site está aberto.
 - **VitalIA:** resumo das últimas medições e cinco dicas de saúde personalizadas. Funciona sem nenhuma chave de API: o próprio servidor monta a análise com regras de saúde e os seus dados. Se você configurar uma chave do Google Gemini, as respostas passam a ser geradas por ele.
 - **Tema claro e escuro**, layout adaptado para celular.
@@ -106,23 +106,34 @@ Todas as rotas de dados exigem o cabeçalho `Authorization: Bearer <token>` e s�
 - **Dados de saúde:** o banco `vitaltrack.db` guarda informações sensíveis sem criptografia. Proteja o arquivo e faça cópias de segurança com cuidado. Para uso com pacientes reais, avalie as exigências da LGPD.
 - **Senhas de exemplo:** nunca envie o arquivo `.env` para o GitHub; ele já está no `.gitignore`.
 
+## Aplicativo Android (APK)
+
+O projeto gera um app Android de testes com **Capacitor** (`.github/workflows/android.yml`). Nesse modo o VitalTrack funciona **offline no próprio aparelho**: as contas, as medições, o peso, os medicamentos e os lembretes ficam salvos localmente, e a VitalIA usa a análise local, sem servidor e sem chave de API.
+
+- **Baixar o APK:** https://github.com/ednetssh/VitalTreck2/releases/download/android-latest/vitaltrack-android.apk
+- **Página da versão de testes:** https://github.com/ednetssh/VitalTreck2/releases/tag/android-latest
+- **Como instalar:** baixe o arquivo no celular Android, abra-o e permita a instalação de apps de fontes desconhecidas quando o sistema pedir. É um APK de testes assinado com a chave de depuração do Android, não uma versão de loja.
+- **Para gerar de novo:** faça um envio para o `main` ou rode o workflow **Android APK** manualmente na aba Actions. O APK fica disponível como artefato do workflow e é publicado na release `android-latest`.
+- **Para compilar na sua máquina:** é preciso ter Java 21 e o Android SDK; depois rode `npm ci`, `npm run android:sync` e `./gradlew assembleDebug` dentro da pasta `android`.
+
+O **iOS** ainda não é gerado: compilar para iPhone exige um Mac com Xcode e, para instalar em aparelhos de outras pessoas ou publicar na App Store, uma conta do Apple Developer Program. O mesmo projeto Capacitor pode receber a plataforma iOS (`npx cap add ios`) numa máquina assim.
+
 ## Limitações conhecidas e próximos passos
 
-- Os lembretes só disparam com a aba do site aberta e com permissão de notificação liberada. Para avisos no celular com o site fechado, o próximo passo é transformar o app em PWA com service worker ou enviar avisos por WhatsApp/e-mail.
+- Os lembretes só disparam com a aba do site aberta e com permissão de notificação liberada; no app Android offline os avisos com o aplicativo fechado ainda não foram implementados. Para avisos no celular com o app fechado, o próximo passo é usar notificações locais ou enviar avisos por WhatsApp/e-mail.
 - Não há confirmação por e-mail nem recuperação de senha.
-- Não há testes automatizados nem rotina de cópia de segurança do banco.
-- No modo local, as dicas não são geradas por um modelo de linguagem: seguem regras gerais de saúde e os seus registros. Para respostas mais variadas e personalizadas, ative o Google Gemini com uma chave.
+- No modo Android offline não há sincronização entre aparelhos nem cópia de segurança automática: quem perder o celular ou limpar os dados do app perde os registros. O site com servidor continua tendo banco SQLite no servidor.
+- No modo local, as dicas não são geradas por um modelo de linguagem: seguem regras gerais de saúde e os seus registros. Para respostas mais variadas e personalizadas, ative o Google Gemini com uma chave (somente no modo site/servidor).
 - A VitalIA pode errar e é apenas informativa; o app reforça o aviso de não substituir um médico.
 
 ## Testes e compilação automática
 
-Cada envio para o branch `main` dispara o fluxo **CI** no GitHub Actions (`.github/workflows/ci.yml`), que:
+Cada envio para o branch `main` dispara dois fluxos no GitHub Actions:
 
-1. Instala as dependências com `npm ci` no Node.js 22.
-2. Confere os tipos com `npm run lint`.
-3. Compila a interface com `npm run build`.
-4. Confirma que o servidor se recusa a iniciar em produção sem `JWT_SECRET`.
-5. Roda `npm test`, que sobe o servidor com um banco temporário e testa cadastro, login, validações, cálculo do IMC, isolamento entre usuários, bloqueio de token forjado e a análise local da VitalIA sem chave (resumo, média, tendência, dicas e leitura em faixa de crise).
+- **CI** (`.github/workflows/ci.yml`): instala as dependências com `npm ci` no Node.js 22, confere os tipos com `npm run lint`, compila a interface com `npm run build`, confirma que o servidor se recusa a iniciar em produção sem `JWT_SECRET` e roda `npm test`.
+- **Android APK** (`.github/workflows/android.yml`): instala as dependências no Node.js 24, confere os tipos, compila a interface no modo celular offline (`npm run build:mobile`), sincroniza o projeto Android e compila o APK de testes com Java 21. O arquivo é salvo como artefato do workflow e publicado na release `android-latest`.
+
+O `npm test` roda duas suítes: `tests/smoke.mjs`, que sobe o servidor com um banco temporário e testa cadastro, login, validações, cálculo do IMC, isolamento entre usuários, bloqueio de token forjado e a análise local da VitalIA sem chave (resumo, média, tendência, dicas e leitura em faixa de crise); e `tests/mobile-local.ts`, que testa o modo celular offline sem precisar de Android (cadastro, login, validações, IMC, isolamento entre contas, persistência dos dados e VitalIA local).
 
 Para rodar os testes na sua máquina: `npm run build` e depois `npm test`.
 
@@ -132,12 +143,16 @@ Para rodar os testes na sua máquina: `npm run build` e depois `npm test`.
 server.ts              Servidor Express, API, banco SQLite, autenticação e IA
 localAi.ts             Resumo e dicas do modo local, gerados sem chave de API
 src/App.tsx            Interface principal (abas, formulários e gráficos)
-src/services/api.ts    Comunicação com o servidor e controle da sessão
+src/services/api.ts    Comunicação com o servidor, controle da sessão e escolha do modo
+src/services/mobileApi.ts  Modo celular offline: dados e contas no próprio aparelho
 src/types.ts           Tipos compartilhados
 src/utils.ts           Classificação da pressão e formatação
 src/index.css          Estilos e tema
+capacitor.config.ts    Configuração do app Android (Capacitor)
+android/               Projeto Android gerado pelo Capacitor
 tests/smoke.mjs        Testes automáticos da API e do servidor
-.github/workflows/     Compilação e testes automáticos no GitHub Actions
+tests/mobile-local.ts  Testes automáticos do modo celular offline
+.github/workflows/     Compilação, testes e APK automáticos no GitHub Actions
 index.html             Página base
 vite.config.ts         Configuração do Vite
 .env.example           Modelo de configuração
